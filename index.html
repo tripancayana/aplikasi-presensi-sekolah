@@ -361,10 +361,24 @@ function gcls(v){if(v==null)return "";if(v<S.cfg.kkm)return "low";if(v<S.cfg.tar
 
 /* ---------- simpan ---------- */
 function setStatus(t,c){status={t:t,c:c||""};var el=$("#st");if(el){el.textContent=t;el.className="stat "+(c||"")}}
-function lsWrite(){try{localStorage.setItem(LS_KEY,JSON.stringify({classes:classes,cur:curId}));localStorage.setItem(LS_CUR,curId||"")}catch(e){}}
+var localWriteFailed=false;
+function lsWrite(){
+  try{
+    var data=JSON.stringify({classes:classes,cur:curId});
+    localStorage.setItem(LS_KEY,data);
+    localStorage.setItem(LS_CUR,curId||"");
+    if(localStorage.getItem(LS_KEY)!==data||localStorage.getItem(LS_CUR)!==(curId||""))throw new Error("Verifikasi penyimpanan tidak cocok.");
+    localWriteFailed=false;return true;
+  }catch(e){
+    localWriteFailed=true;
+    setStatus("Gagal menyimpan di perangkat. Data belum aman! Unduh cadangan segera.","err");
+    return false;
+  }
+}
 function save(id){
   var t=id||curId;
-  dirty=true;lsWrite();setStatus("Menyimpan…");
+  dirty=true;var localOk=lsWrite();
+  if(localOk)setStatus("Menyimpan…");
   if(pending&&pending!==t)doSave(pending);
   pending=t;clearTimeout(saveTimer);
   saveTimer=setTimeout(function(){doSave(pending)},700);
@@ -372,7 +386,7 @@ function save(id){
 function doSave(id){
   pending=null;clearTimeout(saveTimer);
   if(!id||!classes[id])return;
-  if(!db){dirty=false;setStatus("Tersimpan di perangkat ini","ok");return}
+  if(!db){dirty=false;if(localWriteFailed){setStatus("Gagal menyimpan di perangkat. Data belum aman!","err");return}setStatus("Tersimpan di perangkat ini","ok");return}
   db.doc(COL+"/"+id).set(JSON.parse(JSON.stringify(classes[id]))).then(function(){if(!pending){dirty=false;setStatus("Tersimpan","ok")}},
     function(e){dirty=false;setStatus("Gagal menyimpan ("+(e&&e.code||"error")+"). Data aman di perangkat ini.","err")});
 }
@@ -1845,6 +1859,7 @@ function impHtml(){
        '<div><b>'+esc(imp.name)+'</b>: '+imp.rows.length+' siswa baru <span class="hint">(L '+L+' · P '+P+')</span></div>'+
        (imp.dup?'<div class="hint">'+imp.dup+' baris dilewati karena siswanya sudah ada.</div>':'')+
        (imp.blank?'<div class="hint">'+imp.blank+' baris tanpa nama diabaikan.</div>':'')+
+       (imp.invalid?'<div class="warn" style="margin:0">'+imp.invalid+' baris ditolak karena data tidak valid atau melebihi batas karakter.</div>':'')+
        (nj?'<div class="warn" style="margin:0">'+nj+' siswa belum terbaca jenis kelaminnya. Bisa diisi nanti di menu Siswa.</div>':'')+
        imp.rows.slice(0,6).map(function(r,i){return '<div>'+(i+1)+'. '+esc(r.nama)+' <span class="hint">· NIS '+esc(r.nis||"-")+' · NISN '+esc(r.nisn||"-")+' · '+esc(r.jk||"-")+'</span></div>'}).join("")+
        (imp.rows.length>6?'<div class="hint">… dan '+(imp.rows.length-6)+' siswa lainnya.</div>':'')+
@@ -1876,18 +1891,21 @@ function impParse(aoa,name){
     var ln=String(s.nama||"").trim().toLowerCase();
     if(s.nisn)byNisn[s.nisn]=1;if(s.nis)byNis[s.nis]=1;if(ln){byName[ln]=1;if(!s.nisn&&!s.nis)byNameNoId[ln]=1}
   });
-  var rows=[],dup=0,blank=0;
+  var rows=[],dup=0,blank=0,invalid=0;
+  if(!aoa||!aoa.length)return {name:name,rows:[],dup:0,blank:0,invalid:0,err:"Lembar kerja Excel kosong atau tidak dapat dibaca."};
+  if(aoa.length>501)return {name:name,rows:[],dup:0,blank:0,invalid:0,err:"Jumlah baris melebihi batas 500 baris data. Pisahkan file menjadi beberapa bagian."};
   for(i=hi+1;i<aoa.length;i++){
     var r=aoa[i]||[];
-    var nama=m.nama>=0?impCell(r[m.nama]).replace(/\s+/g," "):"";
+    var nama=m.nama>=0?impCell(r[m.nama]).replace(/[\u0000-\u001f\u007f]/g,"").replace(/\s+/g," "):"";
     if(!nama){if(r.some(function(x){return impCell(x)!==""}))blank++;continue}
-    var nis=m.nis>=0?impCell(r[m.nis]):"",nisn=m.nisn>=0?impCell(r[m.nisn]):"",ln=nama.toLowerCase();
+    var nis=m.nis>=0?impCell(r[m.nis]).replace(/[\u0000-\u001f\u007f]/g,""):"",nisn=m.nisn>=0?impCell(r[m.nisn]).replace(/[\u0000-\u001f\u007f]/g,""):"",ln=nama.toLowerCase();
+    if(nama.length>100||nis.length>30||nisn.length>20||/[<>]/.test(nama)){invalid++;continue}
     var isDup=(nisn&&byNisn[nisn])||(nis&&byNis[nis])||(!nisn&&!nis&&byName[ln])||byNameNoId[ln];
     if(isDup){dup++;continue}
     if(nisn)byNisn[nisn]=1;if(nis)byNis[nis]=1;byName[ln]=1;if(!nisn&&!nis)byNameNoId[ln]=1;
     rows.push({nis:nis,nisn:nisn,nama:nama,jk:m.jk>=0?impJk(r[m.jk]):""});
   }
-  return {name:name,rows:rows,dup:dup,blank:blank};
+  return {name:name,rows:rows,dup:dup,blank:blank,invalid:invalid};
 }
 function impPaint(){var c=$("#impcard");if(!c)return;c.outerHTML=impHtml();bindImp()}
 function bindImp(){
@@ -1917,9 +1935,12 @@ function bindImp(){
   c.onchange=function(e){
     var t=e.target;if(t.id!=="impFile")return;
     var f=t.files&&t.files[0];t.value="";if(!f)return;
+    if(f.size>5*1024*1024){imp={err:"Ukuran file melebihi batas 5 MB. Silakan kecilkan atau bagi file terlebih dahulu."};impPaint();return}
     needXlsx().then(function(){return f.arrayBuffer()}).then(function(buf){
       var wb=XLSX.read(new Uint8Array(buf),{type:"array"});
+      if(!wb.SheetNames||!wb.SheetNames.length)throw new Error("Lembar kerja tidak ditemukan");
       var ws=wb.Sheets[wb.SheetNames[0]];
+      if(!ws)throw new Error("Lembar kerja pertama tidak dapat dibaca");
       var aoa=XLSX.utils.sheet_to_json(ws,{header:1,defval:"",raw:true});
       imp=impParse(aoa,f.name);impPaint();
     }).catch(function(){imp={err:"File tidak bisa dibaca. Pastikan formatnya .xlsx, .xls, atau .csv dan koneksi internet aktif."};impPaint()});
@@ -2020,12 +2041,15 @@ function paintGuru(){
   var x=$("#br_guru"),y=$("#br_nip"),x2=$("#lp_guru"),y2=$("#lp_nip");
   [[x,BR.guru],[x2,BR.guru],[y,BR.nip],[y2,BR.nip]].forEach(function(p){if(p[0]&&document.activeElement!==p[0])p[0].value=p[1]||""});
 }
+var brandLocalWriteFailed=false;
 function saveBrand(){
-  brandDirty=true;var mySeq=++brandSeq;try{localStorage.setItem(LS_BR,JSON.stringify(BR))}catch(e){}
-  setStatus("Menyimpan…");clearTimeout(brandTimer);
+  brandDirty=true;var mySeq=++brandSeq,brandData=JSON.stringify(BR);
+  try{localStorage.setItem(LS_BR,brandData);if(localStorage.getItem(LS_BR)!==brandData)throw new Error("Verifikasi pengaturan tidak cocok.");brandLocalWriteFailed=false}
+  catch(e){brandLocalWriteFailed=true;setStatus("Gagal menyimpan pengaturan di perangkat. Periksa ruang penyimpanan dan buat cadangan.","err")}
+  if(!brandLocalWriteFailed)setStatus("Menyimpan…");clearTimeout(brandTimer);
   brandTimer=setTimeout(function(){
-    if(!db){brandDirty=false;setStatus("Tersimpan di perangkat ini","ok");return}
-    db.doc("pengaturan/umum").set({label:BR.label,title:BR.title,guru:BR.guru||"",nip:BR.nip||"",ttd:BR.ttd||"",ttdMap:BR.ttdMap||{},ttds:BR.ttds||{}}).then(function(){if(mySeq===brandSeq)brandDirty=false;setStatus("Tersimpan","ok")},function(e){if(mySeq===brandSeq)brandDirty=false;setStatus("Gagal menyimpan ("+(e&&e.code||"error")+")","err")});
+    if(!db){brandDirty=false;if(brandLocalWriteFailed){setStatus("Gagal menyimpan pengaturan di perangkat. Data pengaturan belum aman.","err");return}setStatus("Tersimpan di perangkat ini","ok");return}
+    db.doc("pengaturan/umum").set({label:BR.label,title:BR.title,guru:BR.guru||"",nip:BR.nip||"",ttd:BR.ttd||"",ttdMap:BR.ttdMap||{},ttds:BR.ttds||{}}).then(function(){if(mySeq===brandSeq)brandDirty=false;if(brandLocalWriteFailed)setStatus("Pengaturan tersimpan di akun, tetapi gagal disimpan di perangkat.","err");else setStatus("Tersimpan","ok")},function(e){if(mySeq===brandSeq)brandDirty=false;setStatus("Gagal menyimpan ("+(e&&e.code||"error")+")","err")});
   },700);
 }
 function bindBrand(){
@@ -2045,6 +2069,68 @@ function mSetCount(n){
   while(S.meetings.length>n&&S.meetings.length>1){S.meetings.pop();var lj=String(S.meetings.length);delete S.libur[lj];delete S.jurnal[lj];Object.keys(S.perilaku).forEach(function(k){if(k.slice(k.lastIndexOf("_")+1)===lj)delete S.perilaku[k]});S.students.forEach(function(s){s.h=s.h.slice(0,-1)})}
 }
 function mListHtml(){return '<div class="grid" id="mList" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr))">'+S.meetings.map(function(d,j){return '<div class="fld"><label for="md_'+j+'">Pertemuan ke-'+(j+1)+'</label><input type="date" id="md_'+j+'" data-md="'+j+'" value="'+esc(d)+'"></div>'}).join("")+'</div>'}
+function backupPanelHtml(){
+  return '<div class="card" style="margin-top:16px;border:1px solid #9aa9b8;padding:14px"><h3 style="margin:0 0 8px">Cadangan data lengkap</h3>'+
+    '<p class="hint">Simpan seluruh data kelas dan pengaturan lokal ke satu file JSON. Simpan file ini di komputer dan media lain yang aman.</p>'+
+    '<div class="toolbar" style="justify-content:flex-start"><button class="btn pri" type="button" id="backupExport"'+(!usingLocal?' disabled':'')+'>Unduh cadangan lengkap</button><button class="btn" type="button" id="backupImportBtn"'+(!usingLocal?' disabled':'')+'>Pulihkan dari cadangan</button><input id="backupImportFile" type="file" accept=".json,application/json" hidden></div>'+
+    '<p class="hint">'+(usingLocal?'Mode perangkat terdeteksi.':'Fitur cadangan lokal hanya aktif saat aplikasi menggunakan penyimpanan perangkat.')+' Pemulihan akan mengganti data lokal yang sekarang.</p></div>';
+}
+function backupExport(){
+  if(!usingLocal){flash("Cadangan ini hanya untuk mode penyimpanan perangkat.");return}
+  try{
+    if(!lsWrite())throw new Error("Penyimpanan lokal gagal diverifikasi. Cadangan tidak dibuat agar tidak menyimpan data yang belum tersimpan dengan benar.");
+    var keys=[LS_KEY,LS_CUR,LS_BR,LS_SB,LS_TM,LS_MV],store={};
+    keys.forEach(function(k){var v=localStorage.getItem(k);if(v!==null)store[k]=v});
+    store[LS_KEY]=JSON.stringify({classes:classes,cur:curId});
+    var payload={format:"jurnal-harian-nilai-backup",backupVersion:1,appVersion:APP_VER,createdAt:new Date().toISOString(),storage:store};
+    var blob=new Blob([JSON.stringify(payload,null,2)],{type:"application/json;charset=utf-8"});
+    var url=URL.createObjectURL(blob),a=document.createElement("a");
+    a.href=url;a.download="Cadangan_Jurnal_Harian_Nilai_"+new Date().toISOString().slice(0,10)+".json";
+    document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(url)},1500);
+    flash("File cadangan dibuat. Pastikan file masuk ke folder Unduhan.");
+  }catch(e){flash("Gagal membuat cadangan: "+(e&&e.message||"kesalahan browser"));}
+}
+function backupImport(file){
+  if(!usingLocal){flash("Pemulihan hanya tersedia pada mode penyimpanan perangkat.");return}
+  if(!file)return;
+  var reader=new FileReader();
+  reader.onerror=function(){flash("File cadangan tidak dapat dibaca.")};
+  reader.onload=function(){
+    var allowed=[LS_KEY,LS_CUR,LS_BR,LS_SB,LS_TM,LS_MV],before={},written=[];
+    try{
+      var b=JSON.parse(String(reader.result||""));
+      if(!b||b.format!=="jurnal-harian-nilai-backup"||b.backupVersion!==1||!b.storage||typeof b.storage!=="object"||Array.isArray(b.storage)||typeof b.storage[LS_KEY]!=="string")throw new Error("Format file bukan cadangan aplikasi ini.");
+      var data=JSON.parse(b.storage[LS_KEY]);
+      if(!data||!data.classes||typeof data.classes!=="object"||Array.isArray(data.classes))throw new Error("Struktur data kelas tidak valid.");
+      var ids=Object.keys(data.classes);
+      if(!ids.length)throw new Error("Data kelas dalam cadangan kosong.");
+      ids.forEach(function(id){
+        var c=data.classes[id];
+        if(!c||typeof c!=="object"||Array.isArray(c)||!c.info||typeof c.info!=="object"||!Array.isArray(c.students)||!Array.isArray(c.meetings))throw new Error("Struktur kelas '"+id+"' tidak lengkap.");
+        c.students.forEach(function(st){if(!st||typeof st!=="object"||typeof st.nama!=="string")throw new Error("Data murid pada kelas '"+id+"' tidak valid.")});
+      });
+      if(data.cur!=null&&typeof data.cur!=="string")throw new Error("Pilihan kelas aktif dalam cadangan tidak valid.");
+      allowed.forEach(function(k){if(b.storage[k]!=null&&typeof b.storage[k]!=="string")throw new Error("Isi pengaturan cadangan tidak valid.")});
+      if(!data.cur||!data.classes[data.cur])data.cur=ids[0];
+      var prepared={};allowed.forEach(function(k){if(typeof b.storage[k]==="string")prepared[k]=b.storage[k]});
+      prepared[LS_KEY]=JSON.stringify(data);prepared[LS_CUR]=data.cur;
+      if(!confirm("Pulihkan cadangan tanggal "+(b.createdAt||"tidak diketahui")+"? Seluruh data lokal saat ini akan diganti. Pastikan Anda sudah memiliki cadangan kondisi sekarang."))return;
+      allowed.forEach(function(k){before[k]=localStorage.getItem(k)});
+      try{
+        allowed.forEach(function(k){if(Object.prototype.hasOwnProperty.call(prepared,k)){localStorage.setItem(k,prepared[k]);written.push(k)}});
+        allowed.forEach(function(k){if(Object.prototype.hasOwnProperty.call(prepared,k)&&localStorage.getItem(k)!==prepared[k])throw new Error("Verifikasi penulisan gagal pada "+k)});
+      }catch(writeErr){
+        var rollbackErrors=[];
+        allowed.forEach(function(k){if(written.indexOf(k)<0)return;try{if(before[k]===null)localStorage.removeItem(k);else localStorage.setItem(k,before[k])}catch(rbErr){rollbackErrors.push(k)}});
+        if(rollbackErrors.length)throw new Error("Pemulihan gagal dan pengembalian otomatis tidak tuntas untuk: "+rollbackErrors.join(", ")+". Jangan tutup browser; segera unduh/selamatkan data yang masih tersedia.");
+        throw new Error("Pemulihan gagal. Data lokal sebelumnya telah dikembalikan. "+(writeErr&&writeErr.message||"Kesalahan penyimpanan."));
+      }
+      flash("Cadangan berhasil dipulihkan dan diverifikasi. Aplikasi akan dimuat ulang.");
+      setTimeout(function(){location.reload()},500);
+    }catch(e){flash("Pemulihan dibatalkan: "+(e&&e.message||"file tidak valid"));}
+  };
+  reader.readAsText(file);
+}
 function cfgHtml(){
   var c=S.cfg,i=S.info,bs=(Number(c.bobotHadir)||0)+(Number(c.bobotTugas)||0)+(Number(c.bobotUS)||0)+(Number(c.bobotSikap)||0);
   return '<section class="card" id="cfg"><h2>Pengaturan kelas</h2>'+
@@ -2060,11 +2146,15 @@ function cfgHtml(){
    '<div class="fld"><label for="m_0">Tanggal pertemuan ke-1 (mengubah ini menggeser semua tanggal)</label><input type="date" id="m_0" data-m="0" value="'+esc(S.meetings[0]||"")+'"></div></div>'+
    '<div class="toolbar" style="justify-content:flex-start"><button class="btn pri" id="mApply">Terapkan jumlah pertemuan</button><button class="btn" id="mAdd">Tambah 1 pertemuan</button><button class="btn danger" id="mDel">Hapus pertemuan terakhir</button><button class="btn" id="mReset" title="Isi ulang semua tanggal tiap 7 hari dari pertemuan ke-1">Isi ulang tanggal tiap 7 hari</button></div>'+
    '<p class="hint" id="mHint">'+mHintText()+'</p>'+mListHtml()+
-   '<div class="toolbar" style="justify-content:flex-start"><button class="btn danger" id="clsDel">Hapus kelas ini</button></div><p class="hint" id="cfgNote">Data disimpan otomatis'+(usingLocal?' di perangkat ini saja (belum masuk akun).':' di akun Anda dan bisa dibuka dari perangkat lain.')+'</p></section>';
+   '<div class="toolbar" style="justify-content:flex-start"><button class="btn danger" id="clsDel">Hapus kelas ini</button></div><p class="hint" id="cfgNote">Data disimpan otomatis'+(usingLocal?' di perangkat ini saja (belum masuk akun).':' di akun Anda dan bisa dibuka dari perangkat lain.')+'</p>'+backupPanelHtml()+'</section>';
   function f(l,id,v,t){return '<div class="fld"><label for="'+id+'">'+l+'</label><input id="'+id+'" type="'+(t||"text")+'" value="'+esc(v)+'"></div>'}
 }
 function bindCfg(){
   var cfg=$("#cfg");
+  var be=$("#backupExport"),bi=$("#backupImportBtn"),bf=$("#backupImportFile");
+  if(be)be.onclick=backupExport;
+  if(bi&&bf)bi.onclick=function(){bf.click()};
+  if(bf)bf.onchange=function(){var file=bf.files&&bf.files[0];if(file)backupImport(file);bf.value=""};
   function lite(){paintSummary()}
   var map={i_kelas:["info","kelas"],i_mapel:["info","mapel"],i_jadwal:["info","jadwal"],i_semester:["info","semester"],i_guru:["info","guru"]};
   cfg.oninput=function(e){
